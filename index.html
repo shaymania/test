@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Document Capture Prototype (Web + OpenCV.js)</title>
+  <style>
+    :root {
+      --ok: #16a34a;        /* green-600 */
+      --warn: #dc2626;      /* red-600 */
+      --mid: #f59e0b;       /* amber-500 */
+      --bg: #0b1020;
+      --fg: #e5e7eb;
+      --muted: #9ca3af;
+      --card: #111827;
+      --accent: #38bdf8;    /* sky-400 */
+    }
+    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; }
+    .wrap { max-width: 900px; margin: 0 auto; padding: 16px; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+    h1 { font-size: clamp(18px, 2.4vw, 24px); margin: 0; letter-spacing: .3px; }
+    .card { background: var(--card); border: 1px solid #1f2937; border-radius: 16px; padding: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+
+    /* Camera area */
+    .stage { position: relative; border-radius: 16px; overflow: hidden; }
+    video { width: 100%; height: auto; display: block; background: black; object-fit: cover; }
+    canvas#overlay { position: absolute; inset: 0; pointer-events: none; }
+
+    /* Controls */
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    button, select { background: #0b1220; color: var(--fg); border: 1px solid #1f2937; border-radius: 12px; padding: 10px 12px; font-size: 14px; cursor: pointer; }
+    button[disabled] { opacity: .5; cursor: not-allowed; }
+    .pill { border-radius: 999px; padding: 6px 10px; font-size: 12px; }
+
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 10px; }
+    .metric { background: #0e1528; border: 1px solid #1f2937; border-radius: 12px; padding: 8px 10px; font-size: 13px; }
+    .metric b { display:block; font-size:11px; color: var(--muted); font-weight:500; }
+    .metric .val { font-variant-numeric: tabular-nums; }
+
+    .status { margin-top: 8px; font-weight: 600; }
+    .status .good { color: var(--ok); }
+    .status .bad { color: var(--warn); }
+
+    .result { margin-top: 16px; display: grid; grid-template-columns: 1fr; gap: 10px; }
+    .result canvas { width: 100%; height: auto; background: #0a0f1f; border-radius: 12px; border: 1px solid #1f2937; }
+
+    footer { margin-top: 18px; color: var(--muted); font-size: 12px; }
+    a.link { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Document Capture Prototype <span style="color:var(--muted); font-weight:500">(Browser + OpenCV.js)</span></h1>
+      <span id="capability" class="pill" title="Capability status">…</span>
+    </header>
+
+    <section class="card">
+      <div class="stage">
+        <video id="preview" playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+
+      <div class="controls">
+        <button id="startBtn">▶ Start Camera</button>
+        <button id="captureBtn" disabled>📸 Capture</button>
+        <select id="resSelect" title="Resolution">
+          <option value="hd">HD (1280×720)</option>
+          <option value="fhd">FHD (1920×1080)</option>
+        </select>
+        <span id="autoHint" class="pill" style="border:1px solid #1f2937;">Auto-captures when stable ✓</span>
+      </div>
+
+      <div class="grid">
+        <div class="metric"><b>Focus (variance)</b><span class="val" id="mBlur">–</span></div>
+        <div class="metric"><b>Brightness (0–255)</b><span class="val" id="mBright">–</span></div>
+        <div class="metric"><b>Glare (% > 245)</b><span class="val" id="mGlare">–</span></div>
+        <div class="metric"><b>Coverage (% of frame)</b><span class="val" id="mCover">–</span></div>
+        <div class="metric"><b>Stable frames</b><span class="val" id="mStable">0</span></div>
+        <div class="metric"><b>Barcode (optional)</b><span class="val" id="mBarcode">n/a</span></div>
+      </div>
+      <div class="status" id="status">Waiting…</div>
+    </section>
+
+    <section class="card result">
+      <div style="display:flex; gap:10px; align-items:center; justify-content:space-between;">
+        <h2 style="margin:0; font-size:16px;">Result</h2>
+        <a id="downloadLink" class="link" href="#" download="capture.jpg" style="display:none">Download JPEG</a>
+      </div>
+      <canvas id="result" title="Perspective-corrected output"></canvas>
+    </section>
+
+    <footer>
+      <p>Notes: This prototype runs entirely on-device in your browser. It performs real-time checks for focus, brightness, glare, and document coverage; auto-captures when stable; and deskews the result. No images are uploaded. For SSNs/IDs, ensure you comply with applicable privacy and data-handling laws.</p>
+    </footer>
+  </div>
+
+  <!-- Hidden processing canvas (downscaled for speed) -->
+  <canvas id="proc" style="display:none"></canvas>
+
+  <!-- OpenCV.js (official build). Ensure HTTPS origin. -->
+  <script>
+    // Tell OpenCV.js to call main() after WASM is ready
+    window.Module = { onRuntimeInitialized() { window.__opencvReady = true; console.log('OpenCV.js ready'); maybeEnableStart(); } };
+  </script>
+  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+
+  <script>
+    const els = {
+      video: document.getElementById('preview'),
+      overlay: document.getElementById('overlay'),
+      proc: document.getElementById('proc'),
+      startBtn: document.getElementById('startBtn'),
+      captureBtn: document.getElementById('captureBtn'),
+      resSelect: document.getElementById('resSelect'),
+      status: document.getElementById('status'),
+      mBlur: document.getElementById('mBlur'),
+      mBright: document.getElementById('mBright'),
+      mGlare: document.getElementById('mGlare'),
+      mCover: document.getElementById('mCover'),
+      mStable: document.getElementById('mStable'),
+      mBarcode: document.getElementById('mBarcode'),
+      capability: document.getElementById('capability'),
+      result: document.getElementById('result'),
+      downloadLink: document.getElementById('downloadLink'),
+    };
+
+    // Thresholds: tune per device / content
+    const THRESH = {
+      blur: 150.0,         // higher is sharper; 150–300 typical gate
+      brightMin: 60,       // acceptable mean luminance range
+      brightMax: 200,
+      glarePctMax: 3.0,    // % pixels near-white
+      coverMin: 35.0,      // % frame covered by detected quad
+      stableNeeded: 6,     // good frames in a row before autocapture
+    };
+
+    let stream, track, imageCapture, wakeLock;
+    let loopTimer = null;
+    let lastQuad = null; // last detected document quad (processing-space coordinates)
+    let stableCount = 0;
+    let autoCaptured = false;
+
+    function fmt(n, d=0) { return isFinite(n) ? Number(n).toFixed(d) : '–'; }
+
+    function maybeEnableStart() {
+      const ok = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) && window.__opencvReady;
+      els.startBtn.disabled = !ok;
+      els.capability.textContent = ok ? 'Ready' : 'Loading…';
+      els.capability.style.background = ok ? 'rgba(22,163,74,.2)' : 'rgba(245,158,11,.15)';
+      els.capability.style.border = ok ? '1px solid #14532d' : '1px solid #78350f';
+    }
+
+    async function startCamera() {
+      try {
+        const res = els.resSelect.value;
+        const constraints = {
+          audio: false,
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: res === 'fhd' ? 1920 : 1280 },
+            height: { ideal: res === 'fhd' ? 1080 : 720 },
+            focusMode: 'continuous',
+          },
+        };
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        track = stream.getVideoTracks()[0];
+        els.video.srcObject = stream;
+        await els.video.play();
+
+        try { imageCapture = new ImageCapture(track); } catch { imageCapture = null; }
+
+        // Size overlay/proc canvases to the incoming video
+        await new Promise(r => els.video.onloadedmetadata = r);
+        sizeCanvases();
+
+        els.captureBtn.disabled = false; // manual capture allowed; we also do autocapture
+        startProcessingLoop();
+        keepAwake(true);
+      } catch (e) {
+        console.error(e);
+        alert('Camera error: ' + e.message);
+      }
+    }
+
+    function sizeCanvases() {
+      const vw = els.video.videoWidth || 1280;
+      const vh = els.video.videoHeight || 720;
+      els.overlay.width = vw; els.overlay.height = vh;
+      // Processing canvas: downscale for speed (e.g., ~480px width)
+      const targetW = 480;
+      const scale = targetW / vw;
+      els.proc.width = targetW;
+      els.proc.height = Math.round(vh * scale);
+    }
+
+    function drawGuides(ctx, w, h) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56,189,248,.8)';
+      ctx.lineWidth = 2;
+      // Rule-of-thirds
+      ctx.beginPath();
+      ctx.moveTo(w/3, 0); ctx.lineTo(w/3, h);
+      ctx.moveTo(2*w/3, 0); ctx.lineTo(2*w/3, h);
+      ctx.moveTo(0, h/3); ctx.lineTo(w, h/3);
+      ctx.moveTo(0, 2*h/3); ctx.lineTo(w, 2*h/3);
+      ctx.stroke();
+      // Center marker
+      ctx.beginPath();
+      ctx.arc(w/2, h/2, 10, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function orderQuad(pts) {
+      // pts: array of {x,y} length 4. Return ordered [tl, tr, br, bl]
+      const sorted = pts.slice().sort((a,b) => a.y - b.y);
+      const [t1,t2,b1,b2] = [sorted[0], sorted[1], sorted[2], sorted[3]];
+      const [tl,tr] = t1.x < t2.x ? [t1,t2] : [t2,t1];
+      const [bl,br] = b1.x < b2.x ? [b1,b2] : [b2,b1];
+      return [tl,tr,br,bl];
+    }
+
+    function polyArea(pts) {
+      let s = 0; for (let i=0;i<pts.length;i++){ const j=(i+1)%pts.length; s += pts[i].x*pts[j].y - pts[j].x*pts[i].y;} return Math.abs(s/2);
+    }
+
+    function toGrayMatFromCanvas(canvas) {
+      const src = cv.imread(canvas); // RGBA
+      const gray = new cv.Mat();
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      src.delete();
+      return gray;
+    }
+
+    function computeBlurVariance(gray) {
+      const lap = new cv.Mat();
+      cv.Laplacian(gray, lap, cv.CV_64F, 3, 1, 0, cv.BORDER_DEFAULT);
+      const mean = new cv.Mat(); const std = new cv.Mat();
+      cv.meanStdDev(lap, mean, std);
+      const v = Math.pow(std.doubleAt(0,0), 2);
+      lap.delete(); mean.delete(); std.delete();
+      return v;
+    }
+
+    function computeBrightnessAndGlare(gray) {
+      // mean luminance and % of pixels above near-white (245)
+      const mean = new cv.Mat(); const std = new cv.Mat();
+      cv.meanStdDev(gray, mean, std);
+      const m = mean.doubleAt(0,0);
+      mean.delete(); std.delete();
+      const thr = new cv.Mat();
+      cv.threshold(gray, thr, 245, 255, cv.THRESH_BINARY);
+      const white = cv.countNonZero(thr);
+      const pct = (white / (gray.rows * gray.cols)) * 100.0;
+      thr.delete();
+      return { mean: m, glarePct: pct };
+    }
+
+    function detectDocumentQuad(gray) {
+      // Returns {quad: [{x,y}x4], coveragePct}
+      // Pre-blur + Canny for robustness
+      const blurred = new cv.Mat();
+      cv.GaussianBlur(gray, blurred, new cv.Size(5,5), 0);
+      const edges = new cv.Mat();
+      cv.Canny(blurred, edges, 75, 200);
+
+      const contours = new cv.MatVector();
+      const hierarchy = new cv.Mat();
+      cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+      let best = null; let bestArea = 0;
+      for (let i = 0; i < contours.size(); i++) {
+        const cnt = contours.get(i);
+        const peri = cv.arcLength(cnt, true);
+        const approx = new cv.Mat();
+        cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
+        if (approx.rows === 4) {
+          const pts = [];
+          for (let j=0; j<4; j++) { const p = approx.intPtr(j); pts.push({x:p[0], y:p[1]}); }
+          const area = polyArea(pts);
+          if (area > bestArea) { bestArea = area; best = pts; }
+        }
+        approx.delete(); cnt.delete();
+      }
+      contours.delete(); hierarchy.delete(); edges.delete(); blurred.delete();
+
+      if (!best) return null;
+      const frameArea = gray.rows * gray.cols;
+      const coveragePct = (bestArea / frameArea) * 100.0;
+      const quad = orderQuad(best);
+      return { quad, coveragePct };
+    }
+
+    function drawOverlay(quad) {
+      const ctx = els.overlay.getContext('2d');
+      const w = els.overlay.width, h = els.overlay.height;
+      ctx.clearRect(0,0,w,h);
+      drawGuides(ctx, w, h);
+      if (!quad) return;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(22,163,74,.95)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(quad[0].x, quad[0].y);
+      for (let i=1;i<quad.length;i++) ctx.lineTo(quad[i].x, quad[i].y);
+      ctx.closePath();
+      ctx.stroke();
+      // corner dots
+      ctx.fillStyle = 'rgba(56,189,248,1)';
+      quad.forEach(p=>{ ctx.beginPath(); ctx.arc(p.x,p.y,5,0,Math.PI*2); ctx.fill(); });
+      ctx.restore();
+    }
+
+    function updateMetricsUI({blurV, mean, glarePct, coveragePct}) {
+      els.mBlur.textContent   = fmt(blurV, 0);
+      els.mBright.textContent = fmt(mean, 0);
+      els.mGlare.textContent  = fmt(glarePct, 1);
+      els.mCover.textContent  = fmt(coveragePct, 1);
+      els.mStable.textContent = String(stableCount);
+    }
+
+    function gateStatus({okFocus, okExposure, okCoverage}) {
+      const msgs = [];
+      if (!okFocus) msgs.push('Adjust focus (hold steady)');
+      if (!okExposure) msgs.push('Adjust lighting');
+      if (!okCoverage) msgs.push('Fill frame with document');
+      if (msgs.length === 0) {
+        els.status.innerHTML = `<span class="good">Good to capture ✓</span>`;
+      } else {
+        els.status.innerHTML = `<span class="bad">${msgs.join(' · ')}</span>`;
+      }
+    }
+
+    function procToVideoScale() {
+      // Map from processing canvas to overlay/video dimensions
+      const sX = els.overlay.width / els.proc.width;
+      const sY = els.overlay.height / els.proc.height;
+      return { sX, sY };
+    }
+
+    function scaleQuad(quad, sX, sY) {
+      return quad.map(p => ({ x: p.x * sX, y: p.y * sY }));
+    }
+
+    function startProcessingLoop() {
+      const ctx = els.proc.getContext('2d', { willReadFrequently: true });
+      if (loopTimer) clearInterval(loopTimer);
+      autoCaptured = false; stableCount = 0; lastQuad = null;
+
+      loopTimer = setInterval(() => {
+        // Draw current video frame into downscaled processing canvas
+        const vw = els.overlay.width, vh = els.overlay.height;
+        ctx.drawImage(els.video, 0, 0, els.proc.width, els.proc.height);
+
+        // Build grayscale Mat
+        const gray = toGrayMatFromCanvas(els.proc);
+
+        const blurV = computeBlurVariance(gray);
+        const { mean, glarePct } = computeBrightnessAndGlare(gray);
+        const quadInfo = detectDocumentQuad(gray);
+        let coveragePct = 0;
+
+        // Decide gates
+        const okFocus = blurV >= THRESH.blur;
+        const okExposure = (mean >= THRESH.brightMin && mean <= THRESH.brightMax && glarePct <= THRESH.glarePctMax);
+        let okCoverage = false;
+        let drawQuadScaled = null;
+        if (quadInfo) {
+          coveragePct = quadInfo.coveragePct;
+          okCoverage = coveragePct >= THRESH.coverMin;
+          const { sX, sY } = procToVideoScale();
+          drawQuadScaled = scaleQuad(quadInfo.quad, sX, sY);
+          lastQuad = quadInfo.quad; // keep in processing-space for warp later
+        }
+
+        updateMetricsUI({ blurV, mean, glarePct, coveragePct });
+        gateStatus({ okFocus, okExposure, okCoverage });
+
+        // Draw overlay (guides + quad)
+        drawOverlay(drawQuadScaled);
+
+        // Stability counter for auto-capture
+        if (okFocus && okExposure && okCoverage) {
+          stableCount++;
+          els.mStable.textContent = String(stableCount);
+          if (!autoCaptured && stableCount >= THRESH.stableNeeded) {
+            autoCaptured = true;
+            captureCurrentFrame();
+          }
+        } else {
+          stableCount = 0; els.mStable.textContent = '0';
+        }
+
+        gray.delete();
+      }, 150); // ~6–7fps processing; adjust as needed
+    }
+
+    async function captureCurrentFrame() {
+      try {
+        // Prefer full-res stills via ImageCapture, else fall back to video frame
+        let bitmap;
+        if (imageCapture && imageCapture.takePhoto) {
+          const blob = await imageCapture.takePhoto();
+          bitmap = await createImageBitmap(blob);
+        } else {
+          // Fallback: use current video frame bitmap
+          const off = document.createElement('canvas');
+          off.width = els.overlay.width; off.height = els.overlay.height;
+          off.getContext('2d').drawImage(els.video, 0, 0, off.width, off.height);
+          bitmap = await createImageBitmap(off);
+        }
+
+        // Draw to a working canvas
+        const cap = document.createElement('canvas');
+        cap.width = bitmap.width; cap.height = bitmap.height;
+        const cctx = cap.getContext('2d');
+        cctx.drawImage(bitmap, 0, 0);
+
+        // If we have a doc quad from processing, warp it to a normalized rectangle
+        const output = els.result;
+        const aspect = 85.6 / 53.98; // ID-1 card aspect ~1.586
+        const outW = 1000; const outH = Math.round(outW / aspect);
+        output.width = outW; output.height = outH;
+
+        if (lastQuad) {
+          // lastQuad is in processing-canvas coordinates; scale to capture coordinates
+          const sX = cap.width / els.proc.width;
+          const sY = cap.height / els.proc.height;
+          const srcPts = orderQuad(lastQuad).map(p => new cv.Point(p.x * sX, p.y * sY));
+
+          // Destination rectangle (tl,tr,br,bl)
+          const dstPts = [
+            new cv.Point(0, 0),
+            new cv.Point(outW-1, 0),
+            new cv.Point(outW-1, outH-1),
+            new cv.Point(0, outH-1)
+          ];
+
+          // Build Mats
+          const src = cv.imread(cap);
+          const Msrc = cv.matFromArray(4, 1, cv.CV_32FC2, srcPts.flatMap(p=>[p.x, p.y]));
+          const Mdst = cv.matFromArray(4, 1, cv.CV_32FC2, dstPts.flatMap(p=>[p.x, p.y]));
+          const warpMat = cv.getPerspectiveTransform(Msrc, Mdst);
+          const warped = new cv.Mat();
+          cv.warpPerspective(src, warped, warpMat, new cv.Size(outW, outH), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+          cv.imshow(output, warped);
+          // Cleanup
+          src.delete(); Msrc.delete(); Mdst.delete(); warpMat.delete(); warped.delete();
+        } else {
+          // No quad — fallback: just draw the center crop
+          const ctx = output.getContext('2d');
+          const scale = Math.min(cap.width / outW, cap.height / outH);
+          const cw = outW * scale, ch = outH * scale;
+          const sx = (cap.width - cw)/2, sy = (cap.height - ch)/2;
+          ctx.drawImage(cap, sx, sy, cw, ch, 0, 0, outW, outH);
+        }
+
+        // Offer download
+        output.toBlob(b => {
+          if (!b) return;
+          const url = URL.createObjectURL(b);
+          els.downloadLink.href = url;
+          els.downloadLink.style.display = 'inline-block';
+        }, 'image/jpeg', 0.92);
+
+      } catch (e) {
+        console.error('Capture failed', e);
+      }
+    }
+
+    async function keepAwake(on) {
+      try {
+        if (on && 'wakeLock' in navigator) {
+          wakeLock = await navigator.wakeLock.request('screen');
+          wakeLock.addEventListener('release', () => console.log('Wake lock released'));
+        } else if (!on && wakeLock) {
+          await wakeLock.release(); wakeLock = null;
+        }
+      } catch (e) { /* ignore */ }
+    }
+
+    // Optional: quick barcode presence check via native API (if available)
+    async function tryBarcodePresence(canvas) {
+      if (!('BarcodeDetector' in window)) { els.mBarcode.textContent = 'n/a'; return; }
+      try {
+        const det = new BarcodeDetector({ formats: ['pdf417', 'code_128', 'qr_code'] });
+        const bitmap = await createImageBitmap(canvas);
+        const codes = await det.detect(bitmap);
+        els.mBarcode.textContent = codes && codes.length ? `yes (${codes[0].format})` : 'no';
+      } catch { els.mBarcode.textContent = 'n/a'; }
+    }
+
+    // Wire up UI
+    els.startBtn.addEventListener('click', startCamera);
+    els.captureBtn.addEventListener('click', () => { autoCaptured = true; captureCurrentFrame(); });
+    window.addEventListener('beforeunload', () => { if (stream) stream.getTracks().forEach(t => t.stop()); keepAwake(false); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) keepAwake(false); else keepAwake(true); });
+
+    // Recompute capability once OpenCV is ready or on load
+    document.addEventListener('DOMContentLoaded', maybeEnableStart);
+  </script>
+</body>
+</html>
